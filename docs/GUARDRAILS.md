@@ -270,6 +270,19 @@ git push -f origin v1
 forward; a breaking change gets a `v2` tag and the callers are switched by
 the sync. The tags are moved by hand — nothing in CI does it.
 
+**`v2`** exists for `studio-plugin-build.yml` (see STUDIO_BUILD.md). The tags
+cover the whole repository, so `v1` keeps moving for the compatible changes
+of the other workflows — `studio-build.yml` itself does not change
+incompatibly — and `v2` is moved the same way for changes the `@v2` callers
+need:
+
+```sh
+git tag v2.<minor>.<patch> origin/main
+git tag -f v2 origin/main
+git push origin v2.<minor>.<patch>
+git push -f origin v2
+```
+
 ## Infrastructure
 
 - **Org secrets for the test workflows:** Pimcore 12 requires

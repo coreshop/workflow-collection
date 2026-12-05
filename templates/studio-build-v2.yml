@@ -1,0 +1,48 @@
+# ⚠️  CENTRALLY MANAGED FILE — DO NOT EDIT LOCALLY!
+#
+# This file is distributed from coreshop/workflow-collection via file sync
+# (source: templates/studio-build-v2.yml). Local changes will be overwritten by
+# the next sync run via PR.
+
+name: Studio Frontend Build
+
+# For bundles whose Studio plugin is built with @coreshop/studio-build: @coreshop/*
+# comes from the Module Federation share scope at runtime, the npm packages carry
+# only types, so the build needs no composer install and installs with `npm ci`
+# from the committed lock file. See docs/STUDIO_BUILD.md in
+# coreshop/workflow-collection.
+#
+# Pull requests verify only. Pushes to a version branch commit the packaged build
+# (Resources/build-dist/build-<id>.zip); that commit touches nothing but
+# Resources/build-dist, which is not in the paths below, so it never triggers
+# another run. Tag a release after the build commit has landed on the branch.
+on:
+  pull_request:
+    branches: [ '*.x' ]
+    paths:
+      - 'src/**/Resources/assets/pimcore-studio/**'
+      - '.github/workflows/studio-build.yml'
+  push:
+    branches: [ '*.x' ]
+    paths:
+      - 'src/**/Resources/assets/pimcore-studio/**'
+      - '.github/workflows/studio-build.yml'
+  workflow_dispatch:
+
+# A newer push to the same branch supersedes a running build; the commit job of
+# the reusable workflow only ever pushes the archive of the build it belongs to.
+concurrency:
+  group: studio-build-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    uses: coreshop/workflow-collection/.github/workflows/studio-plugin-build.yml@v2
+    # A called workflow gets no secrets by default; needed for the optional
+    # STUDIO_BUILD_APP_* credentials.
+    secrets: inherit

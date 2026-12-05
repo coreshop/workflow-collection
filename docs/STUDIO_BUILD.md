@@ -147,3 +147,44 @@ The workflow only commits the archive. Serving it needs three things in the repo
 - `detect` resolves the paths because the plugin sits under `src` in most repos and under
   `src/Bundle` in others (ticketing, headless); the caller is a synced file, so a local
   override would be overwritten by the next sync run.
+
+## v2: `studio-plugin-build.yml` (bundles on `@coreshop/studio-build`)
+
+`.github/workflows/studio-plugin-build.yml`, referenced as `@v2`, builds the plugins that no
+longer bundle CoreShop's Studio code (coreshop/CoreShop#3358): `@coreshop/*` is consumed from
+the Module Federation share scope with `import: false`, the `@coreshop/*` npm packages carry
+only type declarations, and `@coreshop/studio-build` produces the rsbuild config. That removes
+everything the bundle specifics above exist for:
+
+| | `studio-build.yml` (`@v1`) | `studio-plugin-build.yml` (`@v2`) |
+|---|---|---|
+| CoreShop at build time | sources from `vendor/` (`composer install`) | none; types from npm |
+| Install | `npm install` (lock file gitignored) | `npm ci` from the committed `package-lock.json` |
+| Type check | advisory | gate (when `check-types` exists) |
+| Build id | derived in the workflow, `CORESHOP_BUILD_ID` | derived by the rsbuild config, written to `.build-id` |
+| Packaging | in the workflow | `npm run build` (`studio-package-build`); the workflow verifies the archive |
+| Commit | pushes **and** same-repository pull requests | pushes to `*.x` only; pull requests verify |
+
+Committing on pull requests is what left the runs after a bot commit waiting on
+`action_required` and what put archives on pull request branches that went stale with the next
+push. With v2 a pull request only proves the plugin builds; the version branch gets the archive
+from the build of the merge push. **Tag a release only after that build commit has landed.**
+
+Inputs: `assets_path`, `output_path`, `archive_path` (detected as in v1), `install_command`
+(`npm ci --ignore-scripts --no-audit --no-fund`), `build_command` (`npm run build`),
+`check_types` (`true`), `node_version` (`22`), `runs_on`. Same jobs as v1: `detect`, a
+read-only `build` that uploads the archive diff as a patch, and a `commit` job that runs no
+repository code.
+
+A bundle switches by
+
+1. replacing its rsbuild config with `createCoreShopPluginConfig()`, its `@coreshop/*`
+   dependencies with the type packages, every `@coreshop/<x>/src/...` import with the package
+   root, and committing `package-lock.json` (remove it from `.gitignore`);
+2. `"build": "rsbuild build && studio-package-build --build-dir ../../public/studio --out-dir ../../build-dist"`;
+3. moving the repo in `sync.yml` from the `templates/studio-build.yml` group to the
+   `templates/studio-build-v2.yml` group. Until then the next sync run would put the v1 caller
+   back, so the move belongs in the same rollout as step 1.
+
+`studio-build.yml` stays as it is for the v1 callers (coreshop/CoreShop and the bundles not
+switched yet).

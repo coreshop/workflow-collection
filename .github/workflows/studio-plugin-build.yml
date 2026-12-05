@@ -1,0 +1,371 @@
+name: Studio Plugin Build
+
+# Builds the Pimcore Studio plugin of a bundle repo that consumes CoreShop at runtime, and —
+# on a push to a version branch — commits the packaged build back to that branch.
+#
+# Successor of studio-build.yml for the bundles (callers reference it as `@v2`; see
+# docs/STUDIO_BUILD.md). The plugin's rsbuild config is created by @coreshop/studio-build: every
+# @coreshop/* package is consumed from the Module Federation share scope with `import: false`,
+# the @coreshop/* npm packages carry only type declarations. So, unlike studio-build.yml:
+#
+#   * no `composer install`: the build needs no CoreShop sources from vendor/,
+#   * `npm ci` from the committed package-lock.json (no machine-local `file:` paths any more),
+#   * the type check is a gate (the declarations come from npm, nothing is inherited from vendor/),
+#   * `npm run build` does everything itself: the rsbuild config derives the build id from the
+#     sources and `studio-package-build` packs Resources/build-dist/build-<id>.zip. The workflow
+#     only verifies that the archive of the built id exists, stages and commits.
+#   * **pull requests verify only.** The archive is committed for pushes to a version branch
+#     (`*.x`) and nothing else, so a pull request never gets a bot commit — which left follow-up
+#     runs waiting on `action_required` — and never carries an archive that goes stale with the
+#     next push to its branch. A release is tagged after the build commit on the version branch.
+#
+# The build archive model itself is unchanged: the build id is the identity of a build, one
+# archive per bundle, the expanded build under Resources/public/studio is gitignored and
+# extracted by Pimcore's BuildArchiveExtractor at cache warmup, and an existing archive for the
+# current id is kept untouched.
+
+on:
+  workflow_call:
+    inputs:
+      assets_path:
+        description: >-
+          Directory holding the Studio npm project (package.json, package-lock.json,
+          rsbuild.config.ts). Left empty, the detect job finds it under the PSR-4 root:
+          `src/Resources/assets/pimcore-studio` or `src/Bundle/Resources/assets/pimcore-studio`.
+        type: string
+        default: ''
+      output_path:
+        description: >-
+          Directory the build writes its <build-id> directory into. Left empty, it is the
+          sibling `Resources/public/studio` of the resolved assets path.
+        type: string
+        default: ''
+      archive_path:
+        description: >-
+          Directory the build archive is written to. Left empty, it is the sibling
+          `Resources/build-dist` of the resolved assets path.
+        type: string
+        default: ''
+      install_command:
+        type: string
+        default: 'npm ci --ignore-scripts --no-audit --no-fund'
+      build_command:
+        description: >-
+          Command that builds and packages the plugin, executed in `assets_path`. It has to
+          write `<output_path>/<id>/.build-id` and `<archive_path>/build-<id>.zip`, which
+          `rsbuild build && studio-package-build --build-dir ../../public/studio --out-dir ../../build-dist`
+          with @coreshop/studio-build does.
+        type: string
+        default: 'npm run build'
+      check_types:
+        description: Run `npm run check-types` (when the script exists) and fail the build on errors.
+        type: boolean
+        default: true
+      node_version:
+        type: string
+        default: '22'
+      runs_on:
+        type: string
+        default: '["ubuntu-latest"]'
+
+# No workflow-level `permissions`: it would override what the calling job grants. The jobs
+# that run repository code declare `contents: read` themselves; only the commit job, which
+# runs no repository code, gets the write scope.
+
+env:
+  # The ref the build runs on. For a pull request that is its head commit rather than the merge
+  # ref; a fork can be private and unreadable with this repository's token, so its head is
+  # fetched through the mirror ref GitHub keeps for every pull request.
+  CHECKOUT_REF: ${{ github.event.pull_request && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+
+jobs:
+  # Resolves the layout. Lets the caller be synced to repos that have no Studio plugin (yet):
+  # they skip the build instead of failing.
+  detect:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+
+    permissions:
+      contents: read
+
+    outputs:
+      has_assets: ${{ steps.detect.outputs.has_assets }}
+      assets_path: ${{ steps.detect.outputs.assets_path }}
+      output_path: ${{ steps.detect.outputs.output_path }}
+      archive_path: ${{ steps.detect.outputs.archive_path }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Look for Studio assets
+        id: detect
+        env:
+          ASSETS_PATH: ${{ inputs.assets_path }}
+          OUTPUT_PATH: ${{ inputs.output_path }}
+          ARCHIVE_PATH: ${{ inputs.archive_path }}
+        run: |
+          if [ -n "$ASSETS_PATH" ]; then
+            CANDIDATES="$ASSETS_PATH"
+          else
+            CANDIDATES="src/Resources/assets/pimcore-studio src/Bundle/Resources/assets/pimcore-studio"
+          fi
+
+          FOUND=''
+          for candidate in $CANDIDATES; do
+            if [ -f "${candidate}/package.json" ]; then
+              FOUND="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$FOUND" ]; then
+            echo 'has_assets=false' >> "$GITHUB_OUTPUT"
+            echo "No Studio assets in ${CANDIDATES} — nothing to build." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ ! -f "${FOUND}/package-lock.json" ]; then
+            echo "::error::${FOUND}/package-lock.json is missing. This workflow installs with \`npm ci\`; commit the lock file (and remove it from .gitignore)."
+            exit 1
+          fi
+
+          ROOT="${FOUND%/assets/pimcore-studio}"
+          {
+            echo 'has_assets=true'
+            echo "assets_path=${FOUND}"
+            echo "output_path=${OUTPUT_PATH:-${ROOT}/public/studio}"
+            echo "archive_path=${ARCHIVE_PATH:-${ROOT}/build-dist}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Studio assets: \`${FOUND}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Read-only: runs the repository code (npm hooks are off, but the build runs the rsbuild
+  # config) and captures the resulting archive as a patch. The write scope only exists in the
+  # commit job below.
+  build:
+    needs: detect
+    if: ${{ needs.detect.outputs.has_assets == 'true' }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+
+    permissions:
+      contents: read
+
+    outputs:
+      changed: ${{ steps.capture.outputs.changed }}
+      sha: ${{ steps.capture.outputs.sha }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: 'npm'
+          cache-dependency-path: ${{ needs.detect.outputs.assets_path }}/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ${{ needs.detect.outputs.assets_path }}
+        run: ${{ inputs.install_command }}
+
+      - name: Run esbuild install script
+        working-directory: ${{ needs.detect.outputs.assets_path }}
+        run: npm rebuild esbuild
+
+      - name: Check whether a type check is defined
+        id: scripts
+        if: ${{ inputs.check_types }}
+        working-directory: ${{ needs.detect.outputs.assets_path }}
+        run: |
+          if node -e 'process.exit(require("./package.json").scripts?.["check-types"] ? 0 : 1)'; then
+            echo 'check_types=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'check_types=false' >> "$GITHUB_OUTPUT"
+            echo 'No check-types script in package.json — type check skipped.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run type checks
+        if: ${{ steps.scripts.outputs.check_types == 'true' }}
+        working-directory: ${{ needs.detect.outputs.assets_path }}
+        run: npm run check-types
+
+      - name: Build and package
+        working-directory: ${{ needs.detect.outputs.assets_path }}
+        env:
+          NODE_ENV: production
+        run: ${{ inputs.build_command }}
+
+      # The build id is decided by the rsbuild config; the build writes it into .build-id. The
+      # archive of exactly that id has to exist afterwards, and it must be the only one.
+      - name: Verify the archive
+        id: verify
+        env:
+          OUTPUT_PATH: ${{ needs.detect.outputs.output_path }}
+          ARCHIVE_PATH: ${{ needs.detect.outputs.archive_path }}
+        run: |
+          shopt -s nullglob
+          IDS=("$OUTPUT_PATH"/*/.build-id)
+          if [ "${#IDS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one build with a .build-id under ${OUTPUT_PATH}, found ${#IDS[@]}. The rsbuild config has to come from @coreshop/studio-build (or write <output_path>/<id>/.build-id itself)."
+            exit 1
+          fi
+
+          BUILD_ID="$(tr -d '[:space:]' < "${IDS[0]}")"
+          ARCHIVE="${ARCHIVE_PATH}/build-${BUILD_ID}.zip"
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "::error::The build did not produce ${ARCHIVE}. The build command has to run studio-package-build."
+            exit 1
+          fi
+
+          ARCHIVES=("$ARCHIVE_PATH"/build-*.zip)
+          if [ "${#ARCHIVES[@]}" -ne 1 ]; then
+            echo "::error::${ARCHIVE_PATH} holds ${#ARCHIVES[@]} archives after the build; studio-package-build keeps exactly one."
+            exit 1
+          fi
+
+          echo "build_id=${BUILD_ID}" >> "$GITHUB_OUTPUT"
+          echo "Build id: \`${BUILD_ID}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # `git add --all` also stages the removal of the previous archive when the id changed, so
+      # the patch is a faithful round-trip of the archive directory.
+      - name: Capture the archive as a patch
+        id: capture
+        env:
+          ARCHIVE_PATH: ${{ needs.detect.outputs.archive_path }}
+        run: |
+          git add --all --force -- "${ARCHIVE_PATH}/*"
+          git diff --cached --binary > "${RUNNER_TEMP}/build-dist.patch"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if git diff --cached --quiet; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            echo 'The committed archive is up to date with the sources.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            {
+              echo '### Studio build archive changed by this build'
+              echo
+              echo '```'
+              git diff --cached --stat
+              echo '```'
+              echo
+              echo 'Pull requests do not commit it: the archive is committed by the build of the push to the version branch.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the patch
+        if: ${{ steps.capture.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-dist-patch
+          path: ${{ runner.temp }}/build-dist.patch
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Write-capable, but runs no repository code: it only applies the patch of the build job and
+  # commits it. Only for pushes to a version branch (`*.x`): pull requests, manual runs and
+  # pushes to any other branch build for verification only.
+  commit:
+    needs: build
+    if: ${{ needs.build.outputs.changed == 'true' && github.event_name == 'push' && github.ref_type == 'branch' && endsWith(github.ref_name, '.x') }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+
+    permissions:
+      contents: write
+
+    steps:
+      # The bundles' version branches are not protected, so GITHUB_TOKEN can push the commit.
+      # Where a "CoreShop Studio Build" app is configured, its installation token is used
+      # instead so the commit is attributed to the bot and can bypass a ruleset. Secrets cannot
+      # be read in an `if:` condition, so a step that can see them decides.
+      - name: Check whether the build app is configured
+        id: app-config
+        env:
+          APP_ID: ${{ secrets.STUDIO_BUILD_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.STUDIO_BUILD_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo 'configured=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'configured=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate a token for the commit
+        id: app-token
+        if: ${{ steps.app-config.outputs.configured == 'true' }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.STUDIO_BUILD_APP_ID }}
+          private-key: ${{ secrets.STUDIO_BUILD_APP_PRIVATE_KEY }}
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Download the patch
+        uses: actions/download-artifact@v4
+        with:
+          name: build-dist-patch
+          path: ${{ runner.temp }}
+
+      - name: Commit the packaged build
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          # The patch was taken against the commit the build ran on. If the branch moved on in
+          # the meantime, the newer push runs its own build and supersedes this archive, so a
+          # patch that no longer applies is benign in that case — and only in that case.
+          if ! git apply --index "${RUNNER_TEMP}/build-dist.patch"; then
+            if [ "$(git rev-parse HEAD)" != "${BUILT_SHA}" ]; then
+              echo "::notice::${BRANCH_NAME} moved on during the build; the newer push rebuilds the archive."
+              echo 'Commit skipped: branch moved on during the build.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::The packaged Studio build does not apply to ${BRANCH_NAME} although the branch did not move on."
+            exit 1
+          fi
+
+          # Attribute the commit to whichever identity actually pushes it. The numeric id in
+          # the noreply address is what links a commit to the bot account on GitHub.
+          if [ -n "$APP_SLUG" ]; then
+            BOT_ID="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id 2>/dev/null || true)"
+          fi
+          if [ -n "${BOT_ID:-}" ]; then
+            git config user.name "${APP_SLUG}[bot]"
+            git config user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          fi
+
+          git commit -m 'Build Studio bundle'
+
+          if git push origin HEAD:"${BRANCH_NAME}"; then
+            exit 0
+          fi
+
+          # A rejected push has two very different causes, and only one of them is benign: the
+          # branch moved on while we were building. Anything else — a ruleset rejection, a
+          # missing write scope — means the archive never lands, and that must not pass as a
+          # green job. HEAD~1 is the commit this job started from.
+          git fetch --quiet origin "${BRANCH_NAME}"
+          if [ "$(git rev-parse "origin/${BRANCH_NAME}")" != "$(git rev-parse HEAD~1)" ]; then
+            echo "::notice::${BRANCH_NAME} moved on during the build; the newer push rebuilds the archive."
+            echo 'Push skipped: branch moved on during the build.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "::error::Could not push the packaged Studio build to ${BRANCH_NAME}. The branch did not move on, so the push was refused — check that the calling job grants \`contents: write\`, or configure the STUDIO_BUILD_APP_ID and STUDIO_BUILD_APP_PRIVATE_KEY secrets if the branch is protected by a ruleset."
+          echo 'Push failed: packaged build was not committed.' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
