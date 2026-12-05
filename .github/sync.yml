@@ -101,6 +101,21 @@ group:
         dest: .github/workflows/studio-build.yml
 
   # ──────────────────────────────────────────────────────────────────────
+  # Group 1d: bundle repos whose Studio plugin is built with
+  # @coreshop/studio-build (CoreShop consumed at runtime, types from npm,
+  # committed package-lock.json) — studio-plugin-build.yml@v2, see
+  # docs/STUDIO_BUILD.md. A repo moves here from group 1c in the same rollout
+  # that switches its plugin; the v1 caller cannot build a switched plugin
+  # and vice versa. Empty until the first bundle is switched, hence
+  # commented out.
+  # ──────────────────────────────────────────────────────────────────────
+  # - repos: |
+  #     coreshop/deposit-bundle
+  #   files:
+  #     - source: templates/studio-build-v2.yml
+  #       dest: .github/workflows/studio-build.yml
+
+  # ──────────────────────────────────────────────────────────────────────
   # Groups 2+: Behat domain suite for repos that have Behat tests. One
   # group per repo because the bundle installer name is a template value.
   # ──────────────────────────────────────────────────────────────────────
